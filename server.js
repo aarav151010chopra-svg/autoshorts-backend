@@ -1,244 +1,180 @@
-const express = require("express");
-const cors = require("cors");
-const cron = require("node-cron");
-const fs = require("fs");
-const path = require("path");
-const { execFile } = require("child_process");
-const { google } = require("googleapis");
+const express = require('express');
+const cors = require('cors');
 
 const app = express();
+const PORT = process.env.PORT || 10000;
+
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
-const PORT = process.env.PORT || 3000;
-const DATA_FILE = path.join(__dirname, "state.json");
-const TEMP_DIR = path.join(__dirname, "temp_videos");
-if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR);
+const channelConfigs = {};
 
-const CLIENT_ID = process.env.YT_CLIENT_ID || "";
-const CLIENT_SECRET = process.env.YT_CLIENT_SECRET || "";
-const REDIRECT_URI = process.env.YT_REDIRECT_URI || `http://localhost:${PORT}/oauth2callback`;
+app.get('/', (req, res) => {
+  const { action, slot = '1' } = req.query;
+  const slotNum = Number(slot) || 1;
+  const existing = channelConfigs[slotNum] || {};
 
-function loadState() {
-  if (!fs.existsSync(DATA_FILE)) {
-    return { channels: {}, postedIds: [] };
+  if (action === 'getChannelStats') {
+    return res.status(200).json({
+      ok: true,
+      connected: Boolean(existing.connected),
+      slot: slotNum,
+      channelName: existing.channelName || `Channel Window ${slotNum}`,
+      subscribers: existing.subscribers || 0,
+      videosUploaded: existing.videosUploaded || 0,
+      status: 'ACTIVE (24/7)',
+      config: existing.config || null
+    });
   }
-  return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-}
 
-function saveState(state) {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2));
-}
+  if (action === 'getAuthUrl') {
+    const clientId = process.env.YT_CLIENT_ID || '';
+    const redirectUri =
+      process.env.YT_REDIRECT_URI ||
+      `https://${req.get('host')}/oauth2callback`;
 
-function getOAuthClient() {
-  return new google.auth.OAuth2(CLIENT_ID, CLIENT_SECRET, REDIRECT_URI);
-}
+    if (!clientId) {
+      return res.status(400).json({
+        ok: false,
+        error: 'YT_CLIENT_ID is missing in Render environment variables.'
+      });
+    }
 
-// 1. Save channel tab config (source links, posts/day, times, 24/7 toggle)
-app.post("/api/config", (req, res) => {
-  const { config } = req.body;
-  if (!config || !config.slot) {
-    return res.status(400).json({ error: "Missing channel slot config" });
+    const scope = encodeURIComponent(
+      'https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload'
+    );
+    const state = encodeURIComponent(JSON.stringify({ slot: slotNum }));
+    const authUrl =
+      `https://accounts.google.com/o/oauth2/v2/auth` +
+      `?client_id=${encodeURIComponent(clientId)}` +
+      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+      `&response_type=code` +
+      `&scope=${scope}` +
+      `&access_type=offline` +
+      `&prompt=consent` +
+      `&state=${state}`;
+
+    return res.status(200).json({ ok: true, authUrl, url: authUrl });
   }
-  const state = loadState();
-  state.channels[config.slot] = {
-    ...(state.channels[config.slot] || {}),
-    ...config
-  };
-  saveState(state);
-  res.json({ ok: true, slot: config.slot });
-});
 
-// 2. Start Google OAuth for a specific channel slot (1..10)
-app.get("/auth/youtube", (req, res) => {
-  const slot = req.query.slot || "1";
-  const oauth2Client = getOAuthClient();
-  const url = oauth2Client.generateAuthUrl({
-    access_type: "offline",
-    prompt: "consent",
-    scope: [
-      "https://www.googleapis.com/auth/youtube.readonly",
-      "https://www.googleapis.com/auth/youtube.upload"
-    ],
-    state: String(slot)
+  return res.status(200).json({
+    ok: true,
+    status: 'running',
+    service: '24/7 AutoShorts Backend'
   });
-  res.redirect(url);
 });
 
-// 3. OAuth callback: save tokens & initial channel stats
-app.get("/oauth2callback", async (req, res) => {
-  const { code, state: slot } = req.query;
-  const oauth2Client = getOAuthClient();
-  const { tokens } = await oauth2Client.getToken(code);
-  oauth2Client.setCredentials(tokens);
+app.post('/', (req, res) => {
+  const action = req.query.action || req.body.action;
+  const slotNum = Number(req.query.slot || req.body.slot || 1);
 
-  const youtube = google.youtube({ version: "v3", auth: oauth2Client });
-  const chRes = await youtube.channels.list({
-    part: ["snippet", "statistics"],
-    mine: true
-  });
+  if (action === 'saveConfig' || action === 'syncChannel') {
+    channelConfigs[slotNum] = {
+      ...(channelConfigs[slotNum] || {}),
+      config: req.body,
+      updatedAt: new Date().toISOString()
+    };
 
-  const ch = chRes.data.items && chRes.data.items[0];
-  const db = loadState();
-  db.channels[slot] = {
-    ...(db.channels[slot] || { slot: Number(slot) }),
-    connected: true,
-    tokens,
-    channelId: ch ? ch.id : "",
-    channelName: ch ? ch.snippet.title : `Channel Window ${slot}`,
-    subscribers: ch ? Number(ch.statistics.subscriberCount || 0) : 0,
-    totalVideos: ch ? Number(ch.statistics.videoCount || 0) : 0
-  };
-  saveState(db);
-  res.send("YouTube channel connected! You can close this tab and return to your dashboard.");
+    return res.status(200).json({
+      ok: true,
+      message: `Saved configuration for Channel Window ${slotNum}`,
+      slot: slotNum
+    });
+  }
+
+  return res.status(200).json({ ok: true, received: true });
 });
 
-// 4. Fetch live analytics for dashboard tab
-app.get("/api/stats", async (req, res) => {
-  const slot = String(req.query.slot || "1");
-  const db = loadState();
-  const ch = db.channels[slot];
-  if (!ch || !ch.tokens) {
-    return res.json({ connected: false, slot: Number(slot) });
+app.get('/oauth2callback', async (req, res) => {
+  const { code, error, state } = req.query;
+
+  if (error) {
+    return res
+      .status(400)
+      .send(`<h2>OAuth Error</h2><p>${error}</p>`);
+  }
+
+  if (!code) {
+    return res
+      .status(400)
+      .send('<h2>Missing authorization code</h2><p>Return to AutoShorts Cloud Studio and try again.</p>');
   }
 
   try {
-    const oauth2Client = getOAuthClient();
-    oauth2Client.setCredentials(ch.tokens);
-    const youtube = google.youtube({ version: "v3", auth: oauth2Client });
-    const chRes = await youtube.channels.list({
-      part: ["snippet", "statistics"],
-      mine: true
-    });
-    const item = chRes.data.items && chRes.data.items[0];
-    if (item) {
-      ch.channelName = item.snippet.title;
-      ch.channelId = item.id;
-      ch.subscribers = Number(item.statistics.subscriberCount || 0);
-      ch.totalVideos = Number(item.statistics.videoCount || 0);
-      saveState(db);
-    }
-    res.json({
-      connected: true,
-      channelName: ch.channelName,
-      channelId: ch.channelId,
-      subscribers: ch.subscribers,
-      totalVideos: ch.totalVideos
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Helper: run yt-dlp to get video metadata & download file
-function fetchVideoFromSource(sourceUrl, postedIds) {
-  return new Promise((resolve, reject) => {
-    const args = ["--dump-json", "--no-playlist", "--playlist-end", "10"];
-    if (fs.existsSync(path.join(__dirname, "cookies.txt"))) {
-      args.push("--cookies", path.join(__dirname, "cookies.txt"));
-    }
-    args.push(sourceUrl);
-
-    execFile("yt-dlp", args, { maxBuffer: 1024 * 1024 * 15 }, (err, stdout) => {
-      if (err) return reject(err);
-      const lines = stdout.trim().split("\n").filter(Boolean);
-      for (const line of lines) {
-        try {
-          const meta = JSON.parse(line);
-          const uniqueId = `${meta.extractor || "src"}_${meta.id}`;
-          if (uniqueId && !postedIds.includes(uniqueId) && meta.webpage_url) {
-            return resolve({ uniqueId, meta });
-          }
-        } catch (_) {}
-      }
-      reject(new Error("No new unposted video found in source"));
-    });
-  });
-}
-
-function downloadVideoFile(videoUrl, outPath) {
-  return new Promise((resolve, reject) => {
-    const args = ["-f", "mp4/best", "-o", outPath, videoUrl];
-    if (fs.existsSync(path.join(__dirname, "cookies.txt"))) {
-      args.unshift("--cookies", path.join(__dirname, "cookies.txt"));
-    }
-    execFile("yt-dlp", args, (err) => {
-      if (err) return reject(err);
-      resolve(outPath);
-    });
-  });
-}
-
-async function uploadToYouTubeShort(channelConfig, filePath, title, description) {
-  const oauth2Client = getOAuthClient();
-  oauth2Client.setCredentials(channelConfig.tokens);
-  const youtube = google.youtube({ version: "v3", auth: oauth2Client });
-
-  const cleanTitle = String(title || "New Short #Shorts").slice(0, 100);
-  const cleanDesc = `${description || ""}\n\n#Shorts`.trim().slice(0, 4900);
-
-  const response = await youtube.videos.insert({
-    part: ["snippet", "status"],
-    requestBody: {
-      snippet: {
-        title: cleanTitle,
-        description: cleanDesc,
-        categoryId: "22"
-      },
-      status: {
-        privacyStatus: "public",
-        selfDeclaredMadeForKids: false
-      }
-    },
-    media: {
-      body: fs.createReadStream(filePath)
-    }
-  });
-  return response.data.id;
-}
-
-// 24/7 Scheduler: checks every minute for matching HH:MM post times
-cron.schedule("* * * * *", async () => {
-  const now = new Date();
-  const hh = String(now.getHours()).padStart(2, "0");
-  const mm = String(now.getMinutes()).padStart(2, "0");
-  const currentTime = `${hh}:${mm}`;
-
-  const db = loadState();
-  for (const slotKey of Object.keys(db.channels)) {
-    const ch = db.channels[slotKey];
-    if (!ch || !ch.active24x7 || !ch.connected || !ch.tokens) continue;
-
-    const scheduledTimes = String(ch.postTimes || "")
-      .split(",")
-      .map((t) => t.trim())
-      .filter(Boolean);
-
-    if (!scheduledTimes.includes(currentTime)) continue;
-
-    const sources = String(ch.sourceLinks || "")
-      .split("\n")
-      .map((u) => u.trim())
-      .filter(Boolean);
-
-    for (const srcUrl of sources) {
+    let slotNum = 1;
+    if (state) {
       try {
-        const { uniqueId, meta } = await fetchVideoFromSource(srcUrl, db.postedIds);
-        const filePath = path.join(TEMP_DIR, `${uniqueId}.mp4`);
-        await downloadVideoFile(meta.webpage_url, filePath);
-
-        const originalTitle = meta.title || (meta.description || "").split("\n")[0] || "Short Video";
-        const originalDesc = meta.description || meta.title || "";
-
-        await uploadToYouTubeShort(ch, filePath, originalTitle, originalDesc);
-        db.postedIds.push(uniqueId);
-        saveState(db);
-        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-        break;
-      } catch (err) {
-        console.error(`Slot ${slotKey} error for ${srcUrl}:`, err.message);
-      }
+        const parsed = JSON.parse(decodeURIComponent(state));
+        if (parsed.slot) slotNum = Number(parsed.slot) || 1;
+      } catch (_) {}
     }
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: String(code),
+        client_id: process.env.YT_CLIENT_ID || '',
+        client_secret: process.env.YT_CLIENT_SECRET || '',
+        redirect_uri:
+          process.env.YT_REDIRECT_URI ||
+          `https://${req.get('host')}/oauth2callback`,
+        grant_type: 'authorization_code'
+      })
+    });
+
+    const tokenData = await tokenRes.json();
+
+    if (!tokenRes.ok || !tokenData.access_token) {
+      return res
+        .status(400)
+        .send(`<h2>Token Exchange Failed</h2><pre>${JSON.stringify(tokenData, null, 2)}</pre>`);
+    }
+
+    let channelTitle = `Connected Channel ${slotNum}`;
+    let subscribers = 0;
+    let videosUploaded = 0;
+
+    const ytRes = await fetch(
+      'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true',
+      {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` }
+      }
+    );
+    const ytData = await ytRes.json();
+
+    if (ytData.items && ytData.items.length > 0) {
+      const ch = ytData.items[0];
+      channelTitle = ch.snippet?.title || channelTitle;
+      subscribers = Number(ch.statistics?.subscriberCount || 0);
+      videosUploaded = Number(ch.statistics?.videoCount || 0);
+    }
+
+    channelConfigs[slotNum] = {
+      ...(channelConfigs[slotNum] || {}),
+      connected: true,
+      channelName: channelTitle,
+      subscribers,
+      videosUploaded,
+      tokens: tokenData,
+      connectedAt: new Date().toISOString()
+    };
+
+    return res.status(200).send(`
+      <html>
+        <body style="font-family: sans-serif; padding: 32px; background: #111; color: #fff;">
+          <h2>YouTube Channel Connected</h2>
+          <p><strong>Channel:</strong> ${channelTitle}</p>
+          <p><strong>Slot:</strong> Channel Window ${slotNum}</p>
+          <p>You can close this tab and refresh AutoShorts Cloud Studio.</p>
+        </body>
+      </html>
+    `);
+  } catch (err) {
+    return res
+      .status(500)
+      .send(`<h2>Callback Error</h2><pre>${err.message}</pre>`);
   }
 });
 
